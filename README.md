@@ -76,6 +76,14 @@ executable in `dist/`:
 The executable bundles the Python runtime, tkinter, `requests`, and `beautifulsoup4`,
 so end users need neither Python nor a virtual environment — just double-click it.
 
+## Releases
+
+A GitHub Actions workflow (`.github/workflows/release.yml`) builds the app on Linux
+and Windows and publishes a GitHub Release with both executables attached. Trigger it
+by pushing a version tag (e.g. `v1.1.0`) or via **Actions → Build & Release → Run
+workflow**. Release `v1.0.0` ships `ProductScraper` (Linux) and `ProductScraper.exe`
+(Windows).
+
 ## Usage
 
 ### Graphical interface (recommended)
