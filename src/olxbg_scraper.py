@@ -3,9 +3,10 @@ from bs4 import BeautifulSoup
 import requests
 import re
 import json
+import time
 from urllib.parse import urljoin
 from concurrent.futures import ThreadPoolExecutor
-from typing import List
+from typing import List, Optional, Tuple
 
 
 class OLXBGScraper:
@@ -17,7 +18,17 @@ class OLXBGScraper:
       - the title is in a heading (``h2``/``h3``/``h4``/``h6``)
       - the price is in a ``<p>`` such as ``50 €`` or ``1 200 лв.``
       - the detail link is an ``<a>`` whose href contains ``/d/ad/``
+
+    OLX paginates its search results (typically 52 per page) and exposes the
+    total page count in the embedded ``__PRERENDERED_STATE__`` object. We walk
+    every page (OLX caps a search at ``MAX_PAGES`` / 1000 results) and de-duplicate
+    by URL, since promoted ads can appear on more than one page.
     """
+
+    # OLX caps a single search at 25 pages (1000 listings).
+    MAX_PAGES = 25
+    # Small pause between page requests to stay polite to the site.
+    PAGE_DELAY = 0.3
 
     def __init__(self, keyword: str):
         self.keyword = keyword
@@ -139,89 +150,179 @@ class OLXBGScraper:
                     best = (score, text)
         return self._parse_price(best[1]) if best else 0.0
 
-    def _fetch_olxbg_data(self, keyword: str) -> List[ProductListing]:
+    @staticmethod
+    def _listing_key(listing: ProductListing) -> str:
+        """Stable identity for de-duplicating listings across pages."""
+        if listing.url and listing.url != "N/A":
+            return listing.url
+        return f"{listing.source}|{listing.title}"
+
+    @classmethod
+    def _extend_unique(
+        cls, target: List[ProductListing], candidates: List[ProductListing], seen: set
+    ) -> int:
+        """Append listings not already in ``seen`` and return how many were new."""
+        added = 0
+        for listing in candidates:
+            key = cls._listing_key(listing)
+            if key in seen:
+                continue
+            seen.add(key)
+            target.append(listing)
+            added += 1
+        return added
+
+    @staticmethod
+    def _extract_total_pages(html: str) -> Optional[int]:
+        """Read ``totalPages`` from OLX's embedded ``__PRERENDERED_STATE__`` JSON.
+
+        Returns ``None`` when the state is missing or has an unexpected shape;
+        the caller then falls back to the hard ``MAX_PAGES`` cap.
         """
-        Fetches the HTML content and parses it into ProductListing objects.
-        """
+        match = re.search(
+            r'window\.__PRERENDERED_STATE__\s*=\s*(".*?");\s*\n', html, re.S
+        )
+        if match:
+            try:
+                # The value is a JSON-encoded string containing JSON.
+                state = json.loads(json.loads(match.group(1)))
+                total = state["listing"]["listing"]["totalPages"]
+                return int(total)
+            except (ValueError, TypeError, KeyError):
+                pass
+
+        # Fallback: the escaped JSON is still searchable in the raw HTML.
+        match = re.search(r'totalPages\\":(\d+)', html)
+        return int(match.group(1)) if match else None
+
+    def _fetch_page(self, url: str) -> Optional[str]:
+        """Fetch a single results page. Returns ``None`` on any request error."""
         try:
             headers = {
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
             }
-            print(f"Fetching HTML from: {self.base_url}")
-            response = requests.get(self.base_url, headers=headers, timeout=20)
+            print(f"Fetching HTML from: {url}")
+            response = requests.get(url, headers=headers, timeout=20)
             response.raise_for_status()
-            html_content = response.text
-
-            soup = BeautifulSoup(html_content, "html.parser")
-            products = []
-
-            # --- Primary selector: data-testid="l-card" (current OLX.bg markup) ---
-            listing_containers = soup.find_all(attrs={"data-testid": "l-card"})
-
-            # --- Fallback: common class-name patterns in case markup changes ---
-            if not listing_containers:
-                listing_containers = soup.find_all(
-                    ["div", "article"],
-                    class_=re.compile(r"ad-card|product-card|listing-item|l-card"),
-                )
-
-            if not listing_containers:
-                print("No listing containers found using the current selectors. Returning empty list.")
-                return []
-
-            print(f"Found {len(listing_containers)} potential listing containers.")
-
-            for container in listing_containers:
-                # 1. Title: first heading element inside the card.
-                title_tag = container.find(["h2", "h3", "h4", "h6"])
-                title = title_tag.get_text(strip=True) if title_tag else "N/A"
-
-                # 2. URL: the main detail link (contains /d/ad/ on OLX.bg).
-                url_tag = container.find("a", href=re.compile(r"/d/ad/"))
-                if not url_tag:
-                    url_tag = container.find("a", href=True)
-                url = (
-                    urljoin(self.base_url, url_tag["href"])
-                    if url_tag and url_tag.has_attr("href")
-                    else "N/A"
-                )
-
-                # 3. Price: first element that looks like a price.
-                price = self._extract_price(container)
-
-                # 4. Description: prefer a dedicated description node, otherwise
-                #    fall back to any short paragraph that is not the price line.
-                description = "No description available."
-                desc_tag = container.find(
-                    ["p", "div"], class_=re.compile(r"description|content|details", re.I)
-                )
-                if desc_tag:
-                    description = desc_tag.get_text(strip=True)
-                else:
-                    for p in container.find_all("p"):
-                        text = p.get_text(strip=True)
-                        # Skip the price line and location/date line.
-                        if text and not re.search(r"(€|лв)", text) and len(text) < 200:
-                            description = text
-                            break
-
-                # Only append if we found a title (basic sanity check).
-                if title != "N/A":
-                    products.append(
-                        ProductListing(
-                            title=title,
-                            description=description,
-                            price=price,
-                            url=url,
-                            source="OLX.bg",
-                        )
-                    )
-
-            return products
-
+            return response.text
         except requests.exceptions.RequestException as e:
-            print(f"Error fetching OLX.bg content: {e}")
-            return []
-        except Exception as e:
-            print(f"An error occurred during parsing: {e}")
-            return []
+            print(f"Error fetching OLX.bg content from {url}: {e}")
+            return None
+
+    def _parse_listings(self, html: str) -> Tuple[List[ProductListing], Optional[int]]:
+        """Parse listings (and the total page count) out of one results page."""
+        soup = BeautifulSoup(html, "html.parser")
+        products = []
+
+        # --- Primary selector: data-testid="l-card" (current OLX.bg markup) ---
+        listing_containers = soup.find_all(attrs={"data-testid": "l-card"})
+
+        # --- Fallback: common class-name patterns in case markup changes ---
+        if not listing_containers:
+            listing_containers = soup.find_all(
+                ["div", "article"],
+                class_=re.compile(r"ad-card|product-card|listing-item|l-card"),
+            )
+
+        if not listing_containers:
+            print("No listing containers found using the current selectors.")
+            return [], self._extract_total_pages(html)
+
+        for container in listing_containers:
+            # 1. Title: first heading element inside the card.
+            title_tag = container.find(["h2", "h3", "h4", "h6"])
+            title = title_tag.get_text(strip=True) if title_tag else "N/A"
+
+            # 2. URL: the main detail link (contains /d/ad/ on OLX.bg).
+            url_tag = container.find("a", href=re.compile(r"/d/ad/"))
+            if not url_tag:
+                url_tag = container.find("a", href=True)
+            url = (
+                urljoin(self.base_url, url_tag["href"])
+                if url_tag and url_tag.has_attr("href")
+                else "N/A"
+            )
+
+            # 3. Price: first element that looks like a price.
+            price = self._extract_price(container)
+
+            # 4. Description: prefer a dedicated description node, otherwise
+            #    fall back to any short paragraph that is not the price line.
+            description = "No description available."
+            desc_tag = container.find(
+                ["p", "div"], class_=re.compile(r"description|content|details", re.I)
+            )
+            if desc_tag:
+                description = desc_tag.get_text(strip=True)
+            else:
+                for p in container.find_all("p"):
+                    text = p.get_text(strip=True)
+                    # Skip the price line and location/date line.
+                    if text and not re.search(r"(€|лв)", text) and len(text) < 200:
+                        description = text
+                        break
+
+            # Only append if we found a title (basic sanity check).
+            if title != "N/A":
+                products.append(
+                    ProductListing(
+                        title=title,
+                        description=description,
+                        price=price,
+                        url=url,
+                        source="OLX.bg",
+                    )
+                )
+
+        return products, self._extract_total_pages(html)
+
+    def _fetch_olxbg_data(self, keyword: str) -> List[ProductListing]:
+        """
+        Fetch and parse every page of OLX.bg search results.
+
+        The old implementation only read the first page (52 listings) even though
+        OLX exposes up to 25 pages / 1000 listings for a search.
+        """
+        listings: List[ProductListing] = []
+        seen: set = set()
+        total_pages = self.MAX_PAGES
+        page = 1
+
+        while page <= total_pages:
+            page_url = self.base_url if page == 1 else f"{self.base_url}&page={page}"
+            html = self._fetch_page(page_url)
+            if html is None:
+                # A failed page should not discard the pages we already have.
+                break
+
+            try:
+                page_listings, discovered_pages = self._parse_listings(html)
+            except Exception as e:  # noqa: BLE001 — a bad page should not kill the run
+                print(f"An error occurred while parsing OLX page {page}: {e}")
+                break
+
+            if discovered_pages:
+                total_pages = min(discovered_pages, self.MAX_PAGES)
+
+            if not page_listings:
+                print(f"OLX page {page} returned no listings; stopping.")
+                break
+
+            added = self._extend_unique(listings, page_listings, seen)
+            print(
+                f"OLX page {page}/{total_pages}: {len(page_listings)} listing(s), "
+                f"{added} new (total {len(listings)})."
+            )
+
+            # Some queries return fewer pages than reported, or start repeating
+            # the same results; stop as soon as a page adds nothing new.
+            if added == 0:
+                print("OLX pagination produced no new listings; stopping.")
+                break
+
+            page += 1
+            if page <= total_pages:
+                time.sleep(self.PAGE_DELAY)
+
+        print(f"OLX.bg: collected {len(listings)} unique listing(s).")
+        return listings

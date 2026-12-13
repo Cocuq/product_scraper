@@ -8,6 +8,8 @@ and a **graphical interface (GUI)** built with tkinter.
 ## Features
 
 - Scrape multiple marketplaces in one run (OLX.bg, Bazar.bg, Facebook Marketplace).
+- Walk **every results page** each marketplace exposes (up to its 25-page cap) instead
+  of only the first page, and de-duplicate listings by URL.
 - Robust price parsing that handles both `.` and `,` decimal conventions
   (e.g. `74.14 €`, `149,99€`, `1 200 лв.`).
 - Clean titles, prices, descriptions, and detail URLs extracted from live HTML.
@@ -81,7 +83,7 @@ so end users need neither Python nor a virtual environment — just double-click
 A GitHub Actions workflow (`.github/workflows/release.yml`) builds the app on Linux
 and Windows and publishes a GitHub Release with both executables attached. Trigger it
 by pushing a version tag (e.g. `v1.1.0`) or via **Actions → Build & Release → Run
-workflow**. Release `v1.0.0` ships `ProductScraper` (Linux) and `ProductScraper.exe`
+workflow**. Release `v1.0.1` ships `ProductScraper` (Linux) and `ProductScraper.exe`
 (Windows).
 
 ## Usage
@@ -175,6 +177,10 @@ the orchestrator's market-selection/fallback behaviour, and CSV export.
   entry so the market is still represented in the output.
 - OLX.bg and Bazar.bg selectors are tuned to their current live markup and may need
   adjustment if those sites change their HTML.
+- Result pagination is capped by the marketplaces themselves: OLX.bg exposes at most
+  25 pages (1000 results) per search and Bazar.bg at most 25 pages. The scrapers read
+  each site's page count from the page and stop early when a page adds nothing new.
 - When description keywords are set, each scraper opens every listing's ad page to read the full
-  product description (one extra request per listing, fetched concurrently).
+  product description (one extra request per listing, fetched concurrently). With pagination
+  enabled this can mean hundreds or thousands of detail-page requests for broad keywords.
 - The `data/` directory is currently unused and reserved for raw/intermediate data.

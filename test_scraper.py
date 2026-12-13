@@ -11,9 +11,11 @@ Covers the data model, price parsing (the trickiest logic), the orchestrator's
 market-selection / fallback behaviour, and CSV export.
 """
 
+import json
 import os
 import tempfile
 import unittest
+from unittest import mock
 
 from src.models import ProductListing
 from src.olxbg_scraper import OLXBGScraper
@@ -158,6 +160,119 @@ class TestOrchestrator(unittest.TestCase):
                 ProductListing(title="A", url="u", description="")
             )
         )
+
+
+class TestPagination(unittest.TestCase):
+    """Both scrapers must walk every results page and de-duplicate listings.
+
+    These tests stub ``requests.get`` so they never touch the network.
+    """
+
+    class FakeResponse:
+        status_code = 200
+
+        def __init__(self, text):
+            self.text = text
+
+        def raise_for_status(self):
+            pass
+
+    @staticmethod
+    def _olx_page(ads, total_pages):
+        """Build a minimal OLX results page with the embedded state object."""
+        state = {"listing": {"listing": {"totalPages": total_pages}}}
+        cards = "".join(
+            f'<div data-testid="l-card">'
+            f"<h3>{title}</h3>"
+            f'<a href="/d/ad/{slug}.html">link</a>'
+            f"<p>{price} €</p>"
+            f"<p>Sofia</p>"
+            f"</div>"
+            for title, slug, price in ads
+        )
+        state_js = "window.__PRERENDERED_STATE__= " + json.dumps(json.dumps(state)) + ";\n"
+        return f"<html><script>{state_js}</script>{cards}</html>"
+
+    def test_olx_walks_all_pages_and_dedupes(self):
+        pages = {
+            1: self._olx_page(
+                [("Ad 1", "ad-1", 10), ("Ad 2", "ad-2", 20)], total_pages=2
+            ),
+            # Ad 2 repeats (e.g. a promoted ad appearing again).
+            2: self._olx_page(
+                [("Ad 2", "ad-2", 20), ("Ad 3", "ad-3", 30)], total_pages=2
+            ),
+        }
+        called_urls = []
+
+        def fake_get(url, **_kwargs):
+            called_urls.append(url)
+            page = 2 if "&page=2" in url else 1
+            return self.FakeResponse(pages[page])
+
+        with mock.patch("src.olxbg_scraper.requests.get", side_effect=fake_get), \
+             mock.patch("src.olxbg_scraper.time.sleep"):
+            results = OLXBGScraper("laptop").scrape("laptop")
+
+        self.assertEqual([l.title for l in results], ["Ad 1", "Ad 2", "Ad 3"])
+        self.assertTrue(any("&page=2" in url for url in called_urls))
+        self.assertEqual(len(called_urls), 2)
+
+    @staticmethod
+    def _bazar_page(ads, max_page):
+        cards = "".join(
+            f'<div class="listItemContainer">'
+            f'<a href="/obiava-{slug}/ad-{slug}" title="{title}"></a>'
+            f'<span class="price">{price} €</span>'
+            f'<span class="location">Sofia</span>'
+            f'<span class="date">today</span>'
+            f"</div>"
+            for title, slug, price in ads
+        )
+        return f"<html><script>var maxPage = {max_page};</script>{cards}</html>"
+
+    def test_bazar_walks_all_pages_and_dedupes(self):
+        pages = {
+            1: self._bazar_page(
+                [("Ad 1", "1", 10), ("Ad 2", "2", 20)], max_page=2
+            ),
+            2: self._bazar_page(
+                [("Ad 2", "2", 20), ("Ad 3", "3", 30)], max_page=2
+            ),
+        }
+        called_urls = []
+
+        def fake_get(url, **_kwargs):
+            called_urls.append(url)
+            page = 2 if "&page=2" in url else 1
+            return self.FakeResponse(pages[page])
+
+        with mock.patch("src.bazar_scraper.requests.get", side_effect=fake_get), \
+             mock.patch("src.bazar_scraper.time.sleep"):
+            results = BazarScraper("laptop").scrape("laptop")
+
+        self.assertEqual([l.title for l in results], ["Ad 1", "Ad 2", "Ad 3"])
+        self.assertTrue(any("&page=2" in url for url in called_urls))
+        self.assertEqual(len(called_urls), 2)
+
+    def test_olx_stops_when_page_adds_nothing_new(self):
+        pages = {
+            1: self._olx_page([("Ad 1", "ad-1", 10)], total_pages=25),
+            2: self._olx_page([("Ad 1", "ad-1", 10)], total_pages=25),
+        }
+        called_urls = []
+
+        def fake_get(url, **_kwargs):
+            called_urls.append(url)
+            page = 2 if "&page=2" in url else 1
+            return self.FakeResponse(pages[page])
+
+        with mock.patch("src.olxbg_scraper.requests.get", side_effect=fake_get), \
+             mock.patch("src.olxbg_scraper.time.sleep"):
+            results = OLXBGScraper("laptop").scrape("laptop")
+
+        self.assertEqual([l.title for l in results], ["Ad 1"])
+        self.assertEqual(len(called_urls), 2)
 
 
 class TestCsvExport(unittest.TestCase):
