@@ -1,0 +1,4 @@
+# Core runtime dependencies for the product scraper.
+# Install with:  pip install -r requirements.txt
+requests>=2.31
+beautifulsoup4>=4.12

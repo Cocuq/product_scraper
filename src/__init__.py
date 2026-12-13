@@ -1,0 +1,1 @@
+"""Source package for the product scraper (scrapers + data model)."""
