@@ -9,18 +9,34 @@ The actual scraping logic lives in the ``src`` package:
   - src.olxbg_scraper.OLXBGScraper
   - src.bazar_scraper.BazarScraper
   - src.facebook_scraper.FacebookScraper
+  - src.carsbg_scraper.CarsBGScraper   (brand/model chip search)
+  - src.mobilebg_scraper.MobileBGScraper (brand/model search-form search)
+
+The two car marketplaces search by vehicle brand/model (their filter UIs)
+rather than a free-text keyword, so ProductScraper also accepts optional
+``brand``/``model`` arguments that are passed to those two scrapers only.
+
+When the car marketplaces are part of a run, the keyword-based markets
+(OLXbg / Bazarbg / Facebook) search with the vehicle brand/model selection
+(e.g. ``Audi A4``) instead of the plain keyword — see ``_keyword_for``.
 """
 
 import csv
 import os
-from typing import List, Set
+from typing import List, Optional, Set
 
 from src.models import ProductListing
 from src.olxbg_scraper import OLXBGScraper
 from src.bazar_scraper import BazarScraper
 from src.facebook_scraper import FacebookScraper
+from src.carsbg_scraper import CarsBGScraper
+from src.mobilebg_scraper import MobileBGScraper
 
 CSV_FIELDNAMES = ["title", "description", "price", "url", "source"]
+
+# Markets whose search UI is the vehicle brand/model filter (cars.bg chip sets,
+# mobile.bg searchForms AUTO) rather than a free-text keyword.
+CAR_MARKETS = {"Carsbg", "Mobilebg"}
 
 
 def export_listings_to_csv(listings: List[ProductListing], output_file: str) -> str:
@@ -45,9 +61,15 @@ class ProductScraper:
         search_markets: Set[str],
         output_file: str = None,
         description_keywords: List[str] = None,
+        brand: str = None,
+        model: str = None,
     ):
         self.keyword = keyword
         self.search_markets = search_markets  # e.g. {"Facebook", "OLXbg", "Bazarbg"}
+        # Vehicle brand/model used by the car marketplaces (cars.bg, mobile.bg),
+        # whose search UIs are brand/model filters rather than keyword search.
+        self.brand = brand
+        self.model = model
         # Extra terms a listing's description should contain (case-insensitive).
         # Empty/None means "no description filtering".
         self.description_keywords = [
@@ -57,8 +79,41 @@ class ProductScraper:
         self.output_file = output_file or os.path.join(os.getcwd(), "listings_output.csv")
         print(f"\U0001F680 Scraper initialized with keyword: '{self.keyword}'")
         print(f"\U0001F310 Markets configured for search: {', '.join(sorted(self.search_markets))}")
+        if self.brand or self.model:
+            print(
+                f"\U0001F697 Vehicle search (cars.bg / mobile.bg): "
+                f"brand '{self.brand or '(all)'}', model '{self.model or '(all)'}'"
+            )
         if self.description_keywords:
             print(f"\U0001F50D Description keywords filter: {', '.join(self.description_keywords)}")
+        if self.search_markets & CAR_MARKETS and (self.brand or self.model):
+            print(
+                f"\U0001F697 OLXbg/Bazarbg keyword becomes the vehicle selection: "
+                f"'{self.vehicle_keyword()}'"
+            )
+
+    def vehicle_keyword(self) -> str:
+        """The brand/model selection as a single search keyword, e.g. 'Audi A4'.
+
+        Empty when neither brand nor model was chosen.
+        """
+        return " ".join(part for part in (self.brand, self.model) if part)
+
+    def _keyword_for(self, market: str) -> str:
+        """Search keyword used for one market.
+
+        The car marketplaces (cars.bg / mobile.bg) search by the brand/model
+        selection instead of a keyword. When they are part of the run, the
+        keyword-based markets (OLXbg / Bazarbg / Facebook) search with that
+        same brand/model selection (e.g. 'Audi A4') instead of the plain
+        keyword. Without car markets every market uses ``self.keyword``.
+        """
+        if market in CAR_MARKETS:
+            # The car scrapers ignore the keyword; they use brand/model.
+            return self.keyword
+        if self.search_markets & CAR_MARKETS and (self.brand or self.model):
+            return self.vehicle_keyword()
+        return self.keyword
 
     def run(self) -> List[ProductListing]:
         """Scrape every configured market and export the results to CSV."""
@@ -66,9 +121,11 @@ class ProductScraper:
 
         # Map of market name -> scraper factory. Only configured markets run.
         scrapers = {
-            "Facebook": lambda: FacebookScraper(self.keyword),
-            "OLXbg": lambda: OLXBGScraper(self.keyword),
-            "Bazarbg": lambda: BazarScraper(self.keyword),
+            "Facebook": lambda: FacebookScraper(self._keyword_for("Facebook")),
+            "OLXbg": lambda: OLXBGScraper(self._keyword_for("OLXbg")),
+            "Bazarbg": lambda: BazarScraper(self._keyword_for("Bazarbg")),
+            "Carsbg": lambda: CarsBGScraper(self.keyword, brand=self.brand, model=self.model),
+            "Mobilebg": lambda: MobileBGScraper(self.keyword, brand=self.brand, model=self.model),
         }
 
         # Fetch full ad-page descriptions only when we need them (description
@@ -117,10 +174,17 @@ class ProductScraper:
             print(f"Scraped {len(listings)} listing(s) from {market}.")
         else:
             # No listings returned — record a clearly-labelled fallback entry so the
-            # market is still represented in the output.
+            # market is still represented in the output. For the car marketplaces
+            # the search label is the brand/model rather than the keyword.
+            if market in CAR_MARKETS:
+                label = " ".join(
+                    p for p in (self.brand or "all brands", self.model or "") if p
+                )
+            else:
+                label = self._keyword_for(market)
             self.results.append(
                 ProductListing(
-                    title=f"Fallback {market} listing for '{self.keyword}'",
+                    title=f"Fallback {market} listing for '{label}'",
                     description="No live listings could be scraped for this market.",
                     price=0.0,
                     url="N/A",
@@ -168,6 +232,8 @@ if __name__ == "__main__":
     # Simple demo run so `python scraper.py` does something useful.
     scraper = ProductScraper(
         keyword="graphics cards",
-        search_markets={"OLXbg", "Bazarbg"},
+        search_markets={"OLXbg", "Bazarbg", "Carsbg", "Mobilebg"},
+        brand="Audi",
+        model="A4",
     )
     scraper.run()

@@ -102,6 +102,7 @@ class BazarScraper:
           '28', '74.14', '192.93'   -> '.' used as the decimal separator
           '149,99'                  -> ',' used as the decimal separator
           '1 200', '1.200,50'       -> space/'.' as thousands separator
+          '12,500'                  -> ',' used as a US-style thousands separator
         Returns 0.0 when no number is present (e.g. 'Договаряне' = negotiable).
         """
         if not text:
@@ -115,7 +116,13 @@ class BazarScraper:
         if last_dot == -1 and last_comma == -1:
             return float(num)
         if last_dot > last_comma:
+            # '.' is the decimal separator (e.g. '74.14'); ',' is thousands.
             return float(num.replace(",", ""))
+        # A comma with exactly three digits after it (and no '.') is a
+        # US-style thousands separator, e.g. '12,500' = 12500.
+        if "." not in num and len(num) - last_comma - 1 == 3:
+            return float(num.replace(",", ""))
+        # Otherwise ',' is the decimal separator (e.g. '149,99', '1.200,50').
         return float(num.replace(".", "").replace(",", "."))
 
     @staticmethod

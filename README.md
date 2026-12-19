@@ -1,17 +1,26 @@
 # Product Scraper
 
 A Python web scraper that collects product listings from popular Bulgarian/Balkan
-online marketplaces — **OLX.bg**, **Bazar.bg**, and **Facebook Marketplace** — and
-exports the results to a CSV file. It ships with both a **command-line orchestrator**
-and a **graphical interface (GUI)** built with tkinter.
+online marketplaces — **OLX.bg**, **Bazar.bg**, **Facebook Marketplace**, **cars.bg**
+and **mobile.bg** — and exports the results to a CSV file. It ships with both a
+**command-line orchestrator** and a **graphical interface (GUI)** built with tkinter.
 
 ## Features
 
-- Scrape multiple marketplaces in one run (OLX.bg, Bazar.bg, Facebook Marketplace).
+- Scrape multiple marketplaces in one run (OLX.bg, Bazar.bg, Facebook Marketplace,
+  cars.bg, mobile.bg).
+- The two car marketplaces search by **vehicle brand/model** instead of a keyword:
+  cars.bg's filter is its `mdc-chip-set mdc-chip-set--choice` chip groups on
+  `carslist.php`, mobile.bg's is its `searchForms AUTO` search form (category +
+  marka + model). The GUI exposes shared brand/model dropdowns fed from both sites.
+- When cars.bg and/or mobile.bg are selected, **OLX.bg and Bazar.bg search with the
+  brand/model from the dropdown** (e.g. `Audi A4`) as their keyword, so one run
+  compares the same vehicle across all five marketplaces.
 - Walk **every results page** each marketplace exposes (up to its 25-page cap) instead
   of only the first page, and de-duplicate listings by URL.
 - Robust price parsing that handles both `.` and `,` decimal conventions
-  (e.g. `74.14 €`, `149,99€`, `1 200 лв.`).
+  (e.g. `74.14 €`, `149,99€`, `1 200 лв.`) as well as US-style comma thousands
+  (e.g. cars.bg's `2,399EUR`).
 - Clean titles, prices, descriptions, and detail URLs extracted from live HTML.
 - Graceful fallbacks: a marketplace that fails or returns nothing still produces a
   labelled entry instead of crashing the run.
@@ -35,7 +44,9 @@ product_scraper/
     ├── models.py           # ProductListing dataclass
     ├── olxbg_scraper.py    # OLXBGScraper — scrapes OLX.bg
     ├── bazar_scraper.py    # BazarScraper — scrapes Bazar.bg
-    └── facebook_scraper.py # FacebookScraper — placeholder (see Notes)
+    ├── facebook_scraper.py # FacebookScraper — placeholder (see Notes)
+    ├── carsbg_scraper.py   # CarsBGScraper — scrapes cars.bg (chip-set filters)
+    └── mobilebg_scraper.py # MobileBGScraper — scrapes mobile.bg (searchForms AUTO)
 ```
 
 ## Installation
@@ -97,7 +108,12 @@ python gui.py
 This opens a window where you can:
 
 - Type a **search word** (e.g. `graphics cards`) — this is the term queried on each marketplace.
-- Tick the **marketplaces** to search (OLXbg, Bazarbg, Facebook).
+- Tick the **marketplaces** to search (OLXbg, Bazarbg, Facebook, Carsbg, Mobilebg).
+- For the two **car marketplaces** (Carsbg, Mobilebg) pick a **Vehicle brand** and **Model**
+  from the dropdowns instead — their search UIs are brand/model filters, not free text.
+  Leave them empty to search all brands/models. The keyword is ignored for these two.
+  When either car market is ticked, **OLXbg and Bazarbg search with this brand/model**
+  (e.g. `Audi A4`) as their keyword instead of the text in the Keyword box.
 - (Optional) Enter **description keywords** (comma-separated, e.g. `gaming, rgb`). When provided,
   the scraper **opens each listing's ad page** and reads the full product description (from the
   page's JSON-LD / meta description), keeping only listings whose description contains **any** of
@@ -112,16 +128,20 @@ This opens a window where you can:
 python scraper.py
 ```
 
-Runs a demo scrape (keyword `graphics cards`, markets OLXbg + Bazarbg) and writes
-`listings_output.csv`. You can also use it as a library:
+Runs a demo scrape (keyword `graphics cards`, markets OLXbg + Bazarbg + Carsbg +
+Mobilebg, vehicle Audi A4) and writes `listings_output.csv`. Because the car
+marketplaces are included, OLXbg and Bazarbg search with the keyword `Audi A4`
+(the vehicle brand/model) rather than `graphics cards`. You can also use it as a library:
 
 ```python
 from scraper import ProductScraper
 
 scraper = ProductScraper(
     keyword="graphics cards",                 # the search word
-    search_markets={"OLXbg", "Bazarbg", "Facebook"},
+    search_markets={"OLXbg", "Bazarbg", "Facebook", "Carsbg", "Mobilebg"},
     description_keywords=["gaming", "rgb"],   # optional description filter (any-of)
+    brand="Audi",                             # vehicle brand (Carsbg / Mobilebg)
+    model="A4",                               # vehicle model (Carsbg / Mobilebg)
 )
 results = scraper.run()          # returns List[ProductListing], also exports CSV
 ```
@@ -134,6 +154,22 @@ from src.olxbg_scraper import OLXBGScraper
 scraper = OLXBGScraper("laptop")
 for listing in scraper.scrape("laptop"):
     print(listing.title, listing.price, listing.url)
+```
+
+The two car marketplaces search by brand/model, so they take `brand`/`model` instead of
+a keyword. Both expose `fetch_brands()` / `fetch_models(brand)` so you can populate your
+own selectors, and accept either a display name or the site's internal id/slug:
+
+```python
+from src.carsbg_scraper import CarsBGScraper      # cars.bg chip filters
+from src.mobilebg_scraper import MobileBGScraper  # mobile.bg searchForms AUTO
+
+cars = CarsBGScraper(brand="Audi", model="A4")
+for listing in cars.scrape():
+    print(listing.title, listing.price, listing.url)
+
+mobile = MobileBGScraper(brand="BMW", model="X5")
+print([name for _id, name in mobile.fetch_brands()])   # live brand list
 ```
 
 ## Data Model
@@ -166,11 +202,20 @@ python test_scraper.py
 python -m unittest test_scraper -v
 ```
 
-They cover the data model, price parsing (both `.` and `,` decimal conventions),
-the orchestrator's market-selection/fallback behaviour, and CSV export.
+They cover the data model, price parsing (both `.` and `,` decimal conventions plus
+US-style comma thousands), the car-marketplace chip/filter parsing, the orchestrator's
+market-selection/fallback behaviour, and CSV export.
 
 ## Notes & Limitations
 
+- **cars.bg** has no free-text keyword search: its filter is the set of
+  `mdc-chip-set mdc-chip-set--choice` chip groups on `carslist.php` (brand, model,
+  fuel, gearbox, condition, ...). `CarsBGScraper` therefore searches by brand/model
+  chip ids, walking every results page and de-duplicating by URL.
+- **mobile.bg** likewise searches by its `searchForms AUTO` form (category `pubtype` +
+  brand `marka` + `model`) rather than a keyword; `MobileBGScraper` expresses that
+  selection as the site's SEF listing URLs (`/obiavi/avtomobili-dzhipove/<brand>/<model>`).
+  Its pages are windows-1251 encoded, which the scraper handles.
 - **Facebook Marketplace** scraping is a placeholder (`src/facebook_scraper.py`).
   Real scraping requires authentication and browser automation (e.g. Selenium);
   for now it returns no live listings and the orchestrator adds a labelled fallback

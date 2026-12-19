@@ -18,10 +18,22 @@ from tkinter import ttk, filedialog, messagebox
 from typing import List
 
 from src.models import ProductListing
+from src.carsbg_scraper import CarsBGScraper
+from src.mobilebg_scraper import MobileBGScraper
 from scraper import ProductScraper, export_listings_to_csv
 
 # Marketplaces offered as checkboxes, mapped to the names ProductScraper expects.
-MARKETS = ["OLXbg", "Bazarbg", "Facebook"]
+# Carsbg/Mobilebg search by vehicle brand/model (their filter UIs), not keyword.
+MARKETS = ["OLXbg", "Bazarbg", "Facebook", "Carsbg", "Mobilebg"]
+
+# Car marketplaces that use the shared brand/model selectors.
+CAR_MARKETS = {"Carsbg", "Mobilebg"}
+
+# Fallback brand list used only if the live brand lists cannot be loaded.
+DEFAULT_VEHICLE_BRANDS = [
+    "Audi", "BMW", "Mercedes-Benz", "Opel", "Peugeot", "Renault", "Skoda",
+    "Toyota", "VW", "Ford", "Hyundai", "Kia", "Nissan", "Dacia", "Volvo",
+]
 
 # Default CSV output location (project root), used by the scraper automatically.
 DEFAULT_OUTPUT = "listings_output.csv"
@@ -79,10 +91,21 @@ class ScraperGUI:
         # Facebook is a placeholder; default it off so the first run is quick.
         self.market_vars["Facebook"].set(False)
 
+        # Vehicle brand/model — shared by the cars.bg and mobile.bg marketplaces,
+        # whose search filters (cars.bg chip sets, mobile.bg searchForms) select a
+        # brand and model from lists rather than a free-text keyword.
+        self.brand_var = tk.StringVar()
+        self.model_var = tk.StringVar()
+        # Cached brand/model options keyed by scraper class name.
+        self._brands_cache = {}
+        self._models_cache = {}
+
         self._build_ui()
         self._set_status("Ready. Enter a keyword and click Scrape.")
         # Start polling the queues from the main thread.
         self.root.after(100, self._poll_queues)
+        # Load the vehicle brand list in the background so the UI stays responsive.
+        self._load_brands_async()
 
     # ------------------------------------------------------------------ UI
 
@@ -120,8 +143,42 @@ class ScraperGUI:
             text="(comma-separated; a listing matches if its description contains any of them)",
         ).grid(row=3, column=1, sticky="w", pady=(2, 0))
 
+        # Vehicle brand/model — the search filter for Carsbg and Mobilebg.
+        # These marketplaces select a brand and model from lists instead of a
+        # keyword; the selectors are shared by both car sites.
+        vehicle_frame = ttk.Frame(control)
+        vehicle_frame.grid(row=4, column=0, columnspan=2, sticky="w", pady=(10, 0))
+
+        ttk.Label(vehicle_frame, text="Vehicle brand:").grid(row=0, column=0, sticky="w")
+        self.brand_combo = ttk.Combobox(
+            vehicle_frame,
+            textvariable=self.brand_var,
+            width=22,
+            state="readonly",
+            values=[],
+        )
+        self.brand_combo.grid(row=0, column=1, padx=(6, 16))
+        self.brand_combo.bind("<<ComboboxSelected>>", lambda _e: self._on_brand_selected())
+
+        ttk.Label(vehicle_frame, text="Model:").grid(row=0, column=2, sticky="w")
+        self.model_combo = ttk.Combobox(
+            vehicle_frame,
+            textvariable=self.model_var,
+            width=22,
+            state="readonly",
+            values=[],
+        )
+        self.model_combo.grid(row=0, column=3, padx=(6, 0))
+
+        ttk.Label(
+            control,
+            text="(used by Carsbg and Mobilebg; leave empty to search all brands/models. "
+                 "When either car market is selected, OLXbg/Bazarbg search with this "
+                 "brand/model as their keyword)",
+        ).grid(row=5, column=0, columnspan=2, sticky="w", pady=(2, 0))
+
         buttons_frame = ttk.Frame(control)
-        buttons_frame.grid(row=0, column=2, rowspan=4, sticky="e")
+        buttons_frame.grid(row=0, column=2, rowspan=6, sticky="e")
         self.scrape_btn = ttk.Button(buttons_frame, text="Scrape", command=self._on_scrape)
         self.scrape_btn.pack(fill="x", pady=(0, 4))
         self.export_btn = ttk.Button(buttons_frame, text="Export CSV…", command=self._on_export)
@@ -216,29 +273,138 @@ class ScraperGUI:
             )
         self.count_label.configure(text=f"{len(results)} listings")
 
+    # ------------------------------------------------------ vehicle selectors
+
+    def _load_brands_async(self) -> None:
+        """Fetch the vehicle brand lists for the car marketplaces in the
+        background (tkinter widgets must only be touched from the main thread)."""
+        threading.Thread(target=self._load_brands, daemon=True).start()
+
+    def _load_brands(self) -> None:
+        """Runs off the main thread: pull brand options from both car sites."""
+        brands = []
+        seen = set()
+        self._car_scrapers = (CarsBGScraper(), MobileBGScraper())
+        for scraper in self._car_scrapers:
+            key = type(scraper).__name__
+            try:
+                pairs = scraper.fetch_brands()
+            except Exception as e:  # noqa: BLE001 — fall back to defaults
+                print(f"Could not load brands from {key}: {e}")
+                pairs = []
+            self._brands_cache[key] = pairs
+            for _id, name in pairs:
+                # 'Всички' is the "all" chip, not a real brand.
+                if name and name != "Всички" and name not in seen:
+                    seen.add(name)
+                    brands.append(name)
+        if not brands:
+            brands = list(DEFAULT_VEHICLE_BRANDS)
+        # Report back on the main thread.
+        self.root.after(0, lambda: self._set_brand_values(brands))
+
+    def _set_brand_values(self, brands: List[str]) -> None:
+        """Main-thread: refresh the brand combobox (keeps the current choice)."""
+        current = self.brand_var.get()
+        self.brand_combo.configure(values=brands)
+        if current in brands:
+            self.brand_var.set(current)
+        elif brands:
+            self.brand_var.set(brands[0])
+            # Auto-selecting a brand means we must populate its models too.
+            self._on_brand_selected()
+
+    def _on_brand_selected(self) -> None:
+        """Main-thread handler: load models for the chosen brand."""
+        brand = self.brand_var.get().strip()
+        self.model_var.set("")
+        if not brand:
+            self.model_combo.configure(values=[])
+            return
+        # Use the cache if this brand was already resolved.
+        cached = self._models_cache.get(brand)
+        if cached is not None:
+            self._set_model_values(cached)
+            return
+        threading.Thread(target=self._load_models, args=(brand,), daemon=True).start()
+
+    def _load_models(self, brand: str) -> None:
+        """Runs off the main thread: pull model options for one brand."""
+        models = []
+        seen = set()
+        for scraper in getattr(self, "_car_scrapers", (CarsBGScraper(), MobileBGScraper())):
+            key = type(scraper).__name__
+            try:
+                pairs = self._models_cache.get(key + "|" + brand)
+                if pairs is None:
+                    pairs = scraper.fetch_models(brand)
+                    self._models_cache[key + "|" + brand] = pairs
+            except Exception as e:  # noqa: BLE001 — a site without models is fine
+                print(f"Could not load models from {key} for '{brand}': {e}")
+                pairs = []
+            for _id, name in pairs:
+                if name and name not in seen:
+                    seen.add(name)
+                    models.append(name)
+        if models:
+            self._models_cache[brand] = models
+        self.root.after(0, lambda: self._set_model_values(models))
+
+    def _set_model_values(self, models: List[str]) -> None:
+        """Main-thread: refresh the model combobox."""
+        if models:
+            self.model_combo.configure(values=models)
+        else:
+            # No model list available — search all models of the brand.
+            self.model_combo.configure(values=[])
+            self.model_var.set("")
+
     # ------------------------------------------------------- scrape actions
 
     def _on_scrape(self) -> None:
         if self._scraping:
             return
         keyword = self.keyword_var.get().strip()
-        if not keyword:
-            messagebox.showwarning("Missing keyword", "Please enter a search keyword.")
-            return
         markets = {name for name, var in self.market_vars.items() if var.get()}
         if not markets:
             messagebox.showwarning("No markets", "Please select at least one marketplace.")
             return
+        # The keyword is optional when only the car marketplaces are selected —
+        # those search by brand/model instead.
+        if not keyword and not markets <= CAR_MARKETS:
+            messagebox.showwarning("Missing keyword", "Please enter a search keyword.")
+            return
         # Parse comma-separated description keywords.
         desc_keywords = [k.strip() for k in self.desc_kw_var.get().split(",") if k.strip()]
+        # Vehicle brand/model for the car marketplaces (empty = all).
+        brand = self.brand_var.get().strip() or None
+        model = self.model_var.get().strip() or None
 
         self._scraping = True
         self._set_buttons_running(True)
         status = f"Scraping '{keyword}' from: {', '.join(sorted(markets))}"
+        if markets & CAR_MARKETS:
+            vehicle = f"{brand or 'all brands'}" + (f" {model}" if model else "")
+            status += f" (vehicle: {vehicle})"
+            # The keyword-based markets search with the vehicle brand/model
+            # whenever a car marketplace is selected (see ProductScraper).
+            if brand or model:
+                vehicle_kw = " ".join(p for p in (brand, model) if p)
+                status += f" — OLX/Bazar keyword: '{vehicle_kw}'"
         if desc_keywords:
             status += f" (desc: {', '.join(desc_keywords)})"
         self._set_status(status + "…")
         self._append_log(f"=== Starting scrape for '{keyword}' ({', '.join(sorted(markets))}) ===")
+        if markets & CAR_MARKETS:
+            self._append_log(f"=== Vehicle search: brand '{brand or '(all)'}', model '{model or '(all)'}' ===")
+            if brand or model:
+                vehicle_kw = " ".join(p for p in (brand, model) if p)
+                keyword_markets = sorted(markets - CAR_MARKETS)
+                if keyword_markets:
+                    self._append_log(
+                        f"=== {', '.join(keyword_markets)} will search with keyword "
+                        f"'{vehicle_kw}' (the vehicle brand/model) ==="
+                    )
         if desc_keywords:
             self._append_log(f"=== Description keywords: {', '.join(desc_keywords)} ===")
 
@@ -248,12 +414,19 @@ class ScraperGUI:
 
         worker = threading.Thread(
             target=self._scrape_worker,
-            args=(keyword, markets, desc_keywords),
+            args=(keyword, markets, desc_keywords, brand, model),
             daemon=True,
         )
         worker.start()
 
-    def _scrape_worker(self, keyword: str, markets: set, description_keywords=None) -> None:
+    def _scrape_worker(
+        self,
+        keyword: str,
+        markets: set,
+        description_keywords=None,
+        brand: str = None,
+        model: str = None,
+    ) -> None:
         """Runs in a background thread. Captures scraper output and reports back."""
         original_stdout = sys.stdout
         sys.stdout = QueueLogStream(self.log_queue)
@@ -263,6 +436,8 @@ class ScraperGUI:
                 search_markets=markets,
                 output_file=DEFAULT_OUTPUT,
                 description_keywords=description_keywords,
+                brand=brand,
+                model=model,
             )
             results = scraper.run()
             self.results_queue.put(("done", results, scraper.output_file))

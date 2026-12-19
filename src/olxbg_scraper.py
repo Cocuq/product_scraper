@@ -108,6 +108,7 @@ class OLXBGScraper:
           '50', '74.14', '192.93'   -> '.' used as the decimal separator
           '149,99'                  -> ',' used as the decimal separator
           '1 200', '1.200,50'       -> space/'.' as thousands separator
+          '12,500'                  -> ',' used as a US-style thousands separator
         Returns 0.0 when no number is present (e.g. 'Договаряне' = negotiable).
         """
         if not text:
@@ -126,7 +127,11 @@ class OLXBGScraper:
         if last_dot > last_comma:
             # '.' is decimal (e.g. '74.14', '1,200.50'); ',' is thousands.
             return float(num.replace(",", ""))
-        # ',' is decimal (e.g. '149,99', '1.200,50'); '.' is thousands.
+        # A comma with exactly three digits after it (and no '.') is a
+        # US-style thousands separator, e.g. '12,500' = 12500.
+        if "." not in num and len(num) - last_comma - 1 == 3:
+            return float(num.replace(",", ""))
+        # Otherwise ',' is decimal (e.g. '149,99', '1.200,50'); '.' is thousands.
         return float(num.replace(".", "").replace(",", "."))
 
     def _extract_price(self, container) -> float:

@@ -13,6 +13,7 @@ market-selection / fallback behaviour, and CSV export.
 
 import json
 import os
+import re
 import tempfile
 import unittest
 from unittest import mock
@@ -20,6 +21,8 @@ from unittest import mock
 from src.models import ProductListing
 from src.olxbg_scraper import OLXBGScraper
 from src.bazar_scraper import BazarScraper
+from src.carsbg_scraper import CarsBGScraper
+from src.mobilebg_scraper import MobileBGScraper
 from scraper import ProductScraper, export_listings_to_csv, CSV_FIELDNAMES
 
 
@@ -46,6 +49,8 @@ class TestPriceParsing(unittest.TestCase):
     def check(self, raw, expected):
         self.assertAlmostEqual(OLXBGScraper._parse_price(raw), expected, places=2)
         self.assertAlmostEqual(BazarScraper._parse_price(raw), expected, places=2)
+        self.assertAlmostEqual(CarsBGScraper._parse_price(raw), expected, places=2)
+        self.assertAlmostEqual(MobileBGScraper._parse_price(raw), expected, places=2)
 
     def test_plain_integer(self):
         self.check("50", 50.0)
@@ -58,6 +63,12 @@ class TestPriceParsing(unittest.TestCase):
     def test_comma_decimal(self):
         self.check("149,99", 149.99)
         self.check("8,50", 8.50)
+
+    def test_comma_thousands(self):
+        """cars.bg renders prices like '2,399EUR' (US-style comma thousands)."""
+        self.check("2,399", 2399.0)
+        self.check("2,399EUR", 2399.0)
+        self.check("12,500 лв.", 12500.0)
 
     def test_currency_suffix(self):
         self.check("8€", 8.0)
@@ -79,6 +90,8 @@ class TestPriceParsing(unittest.TestCase):
     def test_none_returns_zero(self):
         self.assertEqual(OLXBGScraper._parse_price(None), 0.0)
         self.assertEqual(BazarScraper._parse_price(None), 0.0)
+        self.assertEqual(CarsBGScraper._parse_price(None), 0.0)
+        self.assertEqual(MobileBGScraper._parse_price(None), 0.0)
 
 
 class TestOrchestrator(unittest.TestCase):
@@ -273,6 +286,458 @@ class TestPagination(unittest.TestCase):
 
         self.assertEqual([l.title for l in results], ["Ad 1"])
         self.assertEqual(len(called_urls), 2)
+
+
+class FakeResponse:
+    """Minimal requests.Response stand-in used by the stubbed tests."""
+
+    status_code = 200
+
+    def __init__(self, text):
+        self.text = text
+        self.encoding = "utf-8"
+
+    def raise_for_status(self):
+        pass
+
+
+class TestCarsBGScraper(unittest.TestCase):
+    """cars.bg searches by brand/model chip filters (mdc-chip-set--choice)."""
+
+    @staticmethod
+    def _brand_chips():
+        """The brandId chip filter group as it appears on carslist.php."""
+        chips = ""
+        for bid, name in [("0", "Всички"), ("8", "Audi"), ("1", "VW"), ("2", "BMW")]:
+            chips += (
+                f'<label for="brandId_{bid}"><div class="mdc-chip">'
+                f'<div class="mdc-chip__ripple"></div>'
+                f'<span class="mdc-chip__text">'
+                f'<input type="radio" name="brandId" id="brandId_{bid}" value="{bid}"/>'
+                f'<label for="brandId_{bid}">{name}</label>'
+                f'</span></div></label>'
+            )
+        return '<div class="mdc-chip-set mdc-chip-set--choice">' + chips + "</div>"
+
+    @staticmethod
+    def _brands_page():
+        """A carslist.php page with the brandId chip filter group."""
+        return f"<html><body>{TestCarsBGScraper._brand_chips()}</body></html>"
+
+    @staticmethod
+    def _models_page():
+        """A carmodel.php page with the models[] chip filter group."""
+        chips = ""
+        for mid, name in [("0", "Всички"), ("1699", "A1"), ("1700", "A4")]:
+            chips += (
+                f'<label for="modelId_{mid}"><div class="mdc-chip">'
+                f'<span class="mdc-chip__text">'
+                f'<input type="checkbox" name="models[]" id="modelId_{mid}" value="{mid}"/>'
+                f'<label for="modelId_{mid}">{name}</label>'
+                f'</span></div></label>'
+            )
+        return (
+            '<html><body>'
+            '<div class="mdc-chip-set mdc-chip-set--choice">' + chips + "</div>"
+            "</body></html>"
+        )
+
+    @staticmethod
+    def _offers_page(offers):
+        """Build a minimal cars.bg results page: the chip filters plus
+        offer-item cards (as the real carslist.php page contains both)."""
+        cards = ""
+        for oid, title, price, desc in offers:
+            cards += (
+                f'<div class="mdc-card offer-item" data-reference="{oid}">'
+                f'<div class="mdc-card__primary-action">'
+                f'<a class="d-grid no-decoration" href="https://www.cars.bg/offer/{oid}">'
+                f'<div class="card__primary">'
+                f'<h6 class="card__title mdc-typography--headline6 price">{price} EUR</h6>'
+                f"</div>"
+                f'<div class="card__primary">'
+                f'<h5 class="card__title mdc-typography--headline5">{title}</h5>'
+                f"</div>"
+                f'<div class="card__secondary mdc-typography--body1">2010, Дизел</div>'
+                f'<div class="card__secondary mdc-typography--body2">{desc}</div>'
+                f"</a></div>"
+                f'<div class="card__footer">частно лице, София</div>'
+                f"</div>"
+            )
+        return (
+            "<html><body>"
+            + TestCarsBGScraper._brand_chips()
+            + cards
+            + "</body></html>"
+        )
+
+    def test_fetch_brands_parses_chip_group(self):
+        scraper = CarsBGScraper()
+        with mock.patch("src.carsbg_scraper.requests.get") as fake_get:
+            fake_get.return_value = FakeResponse(self._brands_page())
+            brands = scraper.fetch_brands()
+        self.assertIn(("8", "Audi"), brands)
+        self.assertIn(("1", "VW"), brands)
+
+    def test_fetch_models_parses_chip_group(self):
+        scraper = CarsBGScraper()
+        with mock.patch("src.carsbg_scraper.requests.get") as fake_get:
+            fake_get.return_value = FakeResponse(self._models_page())
+            models = scraper.fetch_models("8")
+        # The "Всички" (id 0) chip is dropped.
+        self.assertIn(("1699", "A1"), models)
+        self.assertIn(("1700", "A4"), models)
+        self.assertNotIn(("0", "Всички"), models)
+
+    def test_parse_listings(self):
+        scraper = CarsBGScraper()
+        html = self._offers_page(
+            [("abc123", "Audi A1 1.6 TDI", "4 400", "Продавам Audi A1 в добро състояние")]
+        )
+        listings = scraper._parse_listings(html)
+        self.assertEqual(len(listings), 1)
+        l = listings[0]
+        self.assertEqual(l.title, "Audi A1 1.6 TDI")
+        self.assertAlmostEqual(l.price, 4400.0)
+        self.assertEqual(l.url, "https://www.cars.bg/offer/abc123")
+        self.assertEqual(l.description, "Продавам Audi A1 в добро състояние")
+        self.assertEqual(l.source, "Cars.bg")
+
+    def test_build_search_url(self):
+        scraper = CarsBGScraper()
+        self.assertEqual(
+            scraper.build_search_url("8", "1699"),
+            "https://www.cars.bg/carslist.php?brandId=8&models%5B%5D=1699",
+        )
+        self.assertEqual(
+            scraper.build_search_url("8", "1699", page=2),
+            "https://www.cars.bg/carslist.php?brandId=8&models%5B%5D=1699&page=2",
+        )
+        self.assertEqual(
+            scraper.build_search_url(None, None),
+            "https://www.cars.bg/carslist.php",
+        )
+
+    def test_brand_alias_resolution(self):
+        """The shared selector may use 'Volkswagen'; cars.bg chips say 'VW'."""
+        scraper = CarsBGScraper()
+        with mock.patch("src.carsbg_scraper.requests.get") as fake_get:
+            fake_get.return_value = FakeResponse(self._brands_page())
+            self.assertEqual(scraper._resolve_brand_id("Volkswagen"), "1")
+            self.assertEqual(scraper._resolve_brand_id("audi"), "8")
+            self.assertEqual(scraper._resolve_brand_id("BMW"), "2")
+            self.assertIsNone(scraper._resolve_brand_id("Nonexistent Motors"))
+
+    def test_walks_all_pages_and_dedupes(self):
+        pages = {
+            1: self._offers_page(
+                [("a1", "Ad 1", "10", "d1"), ("a2", "Ad 2", "20", "d2")]
+            ),
+            # Ad 2 repeats (promoted ad appearing again).
+            2: self._offers_page(
+                [("a2", "Ad 2", "20", "d2"), ("a3", "Ad 3", "30", "d3")]
+            ),
+        }
+        called_urls = []
+
+        def fake_get(url, **_kwargs):
+            called_urls.append(url)
+            m = re.search(r"page=(\d+)", url)
+            page = int(m.group(1)) if m else 1
+            if page > 2:
+                # No further pages — the scraper must stop on an empty page.
+                return FakeResponse("<html><body></body></html>")
+            return FakeResponse(pages[page])
+
+        with mock.patch("src.carsbg_scraper.requests.get", side_effect=fake_get), \
+             mock.patch("src.carsbg_scraper.time.sleep"):
+            results = CarsBGScraper(brand="8").scrape("ignored")
+
+        self.assertEqual([l.title for l in results], ["Ad 1", "Ad 2", "Ad 3"])
+        self.assertTrue(any("brandId=8" in url for url in called_urls))
+        self.assertEqual(len(called_urls), 3)  # pages 1, 2, then an empty page 3
+
+    def test_stops_when_page_adds_nothing_new(self):
+        same = self._offers_page([("a1", "Ad 1", "10", "d1")])
+
+        def fake_get(url, **_kwargs):
+            return FakeResponse(same)
+
+        with mock.patch("src.carsbg_scraper.requests.get", side_effect=fake_get), \
+             mock.patch("src.carsbg_scraper.time.sleep"):
+            results = CarsBGScraper().scrape("ignored")
+
+        self.assertEqual([l.title for l in results], ["Ad 1"])
+
+
+class TestMobileBGScraper(unittest.TestCase):
+    """mobile.bg searches by the searchForms AUTO filter (category + marka + model)."""
+
+    @staticmethod
+    def _category_page():
+        """A category listing page with brand filter links."""
+        links = ""
+        for slug, name in [("audi", "Audi (16491)"), ("bmw", "BMW (20973)")]:
+            links += (
+                f'<a href="//www.mobile.bg/obiavi/avtomobili-dzhipove/{slug}">{name}</a>'
+            )
+        # Pagination link that must be ignored.
+        links += '<a href="//www.mobile.bg/obiavi/avtomobili-dzhipove/p-2">2</a>'
+        return f"<html><body>{links}</body></html>"
+
+    @staticmethod
+    def _brand_page():
+        """A brand page with model filter links."""
+        links = ""
+        for slug, name in [("a4", "A4 (2771)"), ("a3", "A3 (1601)")]:
+            links += (
+                f'<a href="//www.mobile.bg/obiavi/avtomobili-dzhipove/audi/{slug}">{name}</a>'
+            )
+        links += '<a href="//www.mobile.bg/obiavi/avtomobili-dzhipove/audi/p-2">2</a>'
+        return f"<html><body>{links}</body></html>"
+
+    @staticmethod
+    def _ads_page(ads):
+        """Build a minimal mobile.bg results page with item cards."""
+        cards = ""
+        for aid, title, price, desc in ads:
+            cards += (
+                f'<div class="item TOP" id="ida{aid}">'
+                f'<div class="text">'
+                f'<div class="zaglavie">'
+                f'<a class="title saveSlink" '
+                f'href="//www.mobile.bg/obiava-{aid}-audi">{title}</a>'
+                f'<div class="price"><div>{price} €</div></div>'
+                f"</div>"
+                f'<div class="params"><span>2011 г.</span></div>'
+                f'<div class="info">{desc}</div>'
+                f'<div class="seller"><div class="location">обл. Габрово</div></div>'
+                f"</div></div>"
+            )
+        return f"<html><body>{cards}</body></html>"
+
+    def test_fetch_brands_parses_filter_links(self):
+        scraper = MobileBGScraper()
+        with mock.patch("src.mobilebg_scraper.requests.get") as fake_get:
+            fake_get.return_value = FakeResponse(self._category_page())
+            brands = scraper.fetch_brands()
+        self.assertIn(("audi", "Audi"), brands)
+        self.assertIn(("bmw", "BMW"), brands)
+        # Pagination links are not brands.
+        self.assertNotIn(("p-2", "2"), brands)
+
+    def test_fetch_models_parses_filter_links(self):
+        scraper = MobileBGScraper()
+        with mock.patch("src.mobilebg_scraper.requests.get") as fake_get:
+            fake_get.return_value = FakeResponse(self._brand_page())
+            models = scraper.fetch_models("Audi")
+        self.assertIn(("a4", "A4"), models)
+        self.assertIn(("a3", "A3"), models)
+
+    def test_slugify(self):
+        self.assertEqual(MobileBGScraper.slugify("Mercedes-Benz"), "mercedes-benz")
+        self.assertEqual(MobileBGScraper.slugify("Alfa Romeo"), "alfa-romeo")
+        self.assertEqual(MobileBGScraper.slugify("A4 Allroad"), "a4-allroad")
+        self.assertEqual(MobileBGScraper.slugify("VW"), "vw")
+
+    def test_parse_listings(self):
+        scraper = MobileBGScraper()
+        html = self._ads_page(
+            [("12345", "Audi A1 1.4 Бензин", "4 500", "Нов внос от Германия")]
+        )
+        listings = scraper._parse_listings(html)
+        self.assertEqual(len(listings), 1)
+        l = listings[0]
+        self.assertEqual(l.title, "Audi A1 1.4 Бензин")
+        self.assertAlmostEqual(l.price, 4500.0)
+        self.assertEqual(l.url, "https://www.mobile.bg/obiava-12345-audi")
+        self.assertEqual(l.description, "Нов внос от Германия")
+        self.assertEqual(l.source, "Mobile.bg")
+
+    def test_build_search_url(self):
+        scraper = MobileBGScraper()
+        self.assertEqual(
+            scraper.build_search_url("audi", "a4"),
+            "https://www.mobile.bg/obiavi/avtomobili-dzhipove/audi/a4",
+        )
+        self.assertEqual(
+            scraper.build_search_url("audi", "a4", page=2),
+            "https://www.mobile.bg/obiavi/avtomobili-dzhipove/audi/a4/p-2",
+        )
+        self.assertEqual(
+            scraper.build_search_url(),
+            "https://www.mobile.bg/obiavi/avtomobili-dzhipove",
+        )
+
+    def test_walks_all_pages_and_dedupes(self):
+        pages = {
+            1: self._ads_page(
+                [("1", "Ad 1", "10", "d1"), ("2", "Ad 2", "20", "d2")]
+            ),
+            2: self._ads_page(
+                [("2", "Ad 2", "20", "d2"), ("3", "Ad 3", "30", "d3")]
+            ),
+        }
+        called_urls = []
+
+        def fake_get(url, **_kwargs):
+            called_urls.append(url)
+            m = re.search(r"/p-(\d+)", url)
+            page = int(m.group(1)) if m else 1
+            if page > 2:
+                # No further pages — the scraper must stop on an empty page.
+                return FakeResponse("<html><body></body></html>")
+            return FakeResponse(pages[page])
+
+        with mock.patch("src.mobilebg_scraper.requests.get", side_effect=fake_get), \
+             mock.patch("src.mobilebg_scraper.time.sleep"):
+            results = MobileBGScraper(brand="Audi", model="A4").scrape("ignored")
+
+        self.assertEqual([l.title for l in results], ["Ad 1", "Ad 2", "Ad 3"])
+        self.assertTrue(any("/audi/a4" in url for url in called_urls))
+        self.assertEqual(len(called_urls), 3)  # pages 1, 2, then an empty page 3
+
+    def test_stops_when_page_adds_nothing_new(self):
+        same = self._ads_page([("1", "Ad 1", "10", "d1")])
+
+        def fake_get(url, **_kwargs):
+            return FakeResponse(same)
+
+        with mock.patch("src.mobilebg_scraper.requests.get", side_effect=fake_get), \
+             mock.patch("src.mobilebg_scraper.time.sleep"):
+            results = MobileBGScraper().scrape("ignored")
+
+        self.assertEqual([l.title for l in results], ["Ad 1"])
+
+
+class TestCarMarketsOrchestration(unittest.TestCase):
+    """ProductScraper must wire brand/model through to the car marketplaces."""
+
+    def test_init_stores_brand_and_model(self):
+        scraper = ProductScraper(
+            "laptop", {"Carsbg", "Mobilebg"}, brand="Audi", model="A4"
+        )
+        self.assertEqual(scraper.brand, "Audi")
+        self.assertEqual(scraper.model, "A4")
+
+    def test_car_markets_run_with_brand_model(self):
+        cars_html = TestCarsBGScraper._offers_page(
+            [("c1", "Audi A4", "10000", "desc cars")]
+        )
+        mobile_html = TestMobileBGScraper._ads_page(
+            [("m1", "Audi A4", "9500", "desc mobile")]
+        )
+
+        # Both scrapers import the same `requests` module, so a single patch
+        # with a URL dispatcher stands in for both sites.
+        def fake_get(url, **_kwargs):
+            if "cars.bg" in url:
+                return FakeResponse(cars_html)
+            return FakeResponse(mobile_html)
+
+        scraper = ProductScraper(
+            "ignored", {"Carsbg", "Mobilebg"}, brand="Audi", model="A4"
+        )
+        with mock.patch("requests.get", side_effect=fake_get), \
+             mock.patch("src.carsbg_scraper.time.sleep"), \
+             mock.patch("src.mobilebg_scraper.time.sleep"):
+            results = scraper.run()
+
+        sources = {l.source for l in results}
+        self.assertEqual(sources, {"Cars.bg", "Mobile.bg"})
+        titles = {l.title for l in results}
+        self.assertEqual(titles, {"Audi A4"})
+
+
+class TestVehicleKeywordDerivation(unittest.TestCase):
+    """When cars.bg / mobile.bg are selected, OLX and Bazar search with the
+    vehicle brand/model from the dropdown instead of the plain keyword."""
+
+    def test_keyword_for_uses_brand_model_when_car_markets_selected(self):
+        scraper = ProductScraper(
+            "graphics cards",
+            {"OLXbg", "Bazarbg", "Carsbg", "Mobilebg"},
+            brand="Audi",
+            model="A4",
+        )
+        self.assertEqual(scraper._keyword_for("OLXbg"), "Audi A4")
+        self.assertEqual(scraper._keyword_for("Bazarbg"), "Audi A4")
+        self.assertEqual(scraper._keyword_for("Facebook"), "Audi A4")
+
+    def test_keyword_for_unchanged_without_car_markets(self):
+        scraper = ProductScraper(
+            "graphics cards", {"OLXbg", "Bazarbg"}, brand="Audi", model="A4"
+        )
+        self.assertEqual(scraper._keyword_for("OLXbg"), "graphics cards")
+        self.assertEqual(scraper._keyword_for("Bazarbg"), "graphics cards")
+
+    def test_keyword_for_brand_only(self):
+        scraper = ProductScraper("k", {"Carsbg"}, brand="BMW")
+        self.assertEqual(scraper.vehicle_keyword(), "BMW")
+        self.assertEqual(scraper._keyword_for("OLXbg"), "BMW")
+
+    def test_keyword_for_no_vehicle_selection(self):
+        scraper = ProductScraper("k", {"Carsbg", "Mobilebg"})
+        self.assertEqual(scraper._keyword_for("OLXbg"), "k")
+
+    def test_run_uses_vehicle_keyword_for_olx_and_bazar(self):
+        """End-to-end: the URLs OLX/Bazar receive must carry q=Audi+A4."""
+        called_urls = []
+
+        def fake_get(url, **_kwargs):
+            called_urls.append(url)
+            if "cars.bg" in url:
+                return FakeResponse(
+                    TestCarsBGScraper._offers_page(
+                        [("c1", "Audi A4", "10000", "desc cars")]
+                    )
+                )
+            if "mobile.bg" in url:
+                return FakeResponse(
+                    TestMobileBGScraper._ads_page(
+                        [("m1", "Audi A4", "9500", "desc mobile")]
+                    )
+                )
+            if "olx.bg" in url:
+                return FakeResponse(
+                    TestPagination._olx_page(
+                        [("o1", "audi-a4", 10000)], total_pages=1
+                    )
+                )
+            return FakeResponse(
+                TestPagination._bazar_page([("b1", "1", 10000)], max_page=1)
+            )
+
+        scraper = ProductScraper(
+            "graphics cards",
+            {"OLXbg", "Bazarbg", "Carsbg", "Mobilebg"},
+            brand="Audi",
+            model="A4",
+        )
+        with mock.patch("requests.get", side_effect=fake_get), \
+             mock.patch("src.carsbg_scraper.time.sleep"), \
+             mock.patch("src.mobilebg_scraper.time.sleep"), \
+             mock.patch("src.olxbg_scraper.time.sleep"), \
+             mock.patch("src.bazar_scraper.time.sleep"):
+            results = scraper.run()
+
+        # All four markets produced listings.
+        self.assertEqual(
+            {l.source for l in results},
+            {"Cars.bg", "Mobile.bg", "OLX.bg", "Bazar.bg"},
+        )
+        # OLX and Bazar searched with the vehicle brand/model, not 'graphics cards'.
+        olx_urls = [u for u in called_urls if "olx.bg" in u]
+        bazar_urls = [u for u in called_urls if "bazar.bg" in u]
+        self.assertTrue(olx_urls)
+        self.assertTrue(bazar_urls)
+        for u in olx_urls:
+            self.assertIn("q=Audi+A4", u)
+        for u in bazar_urls:
+            self.assertIn("q=Audi+A4", u)
+        # The car marketplaces still used their own brand/model filters.
+        self.assertTrue(any("brandId=8" in u for u in called_urls if "cars.bg" in u))
+        self.assertTrue(any("/audi/a4" in u for u in called_urls if "mobile.bg" in u))
 
 
 class TestCsvExport(unittest.TestCase):
